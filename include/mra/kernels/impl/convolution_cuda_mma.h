@@ -132,7 +132,7 @@ namespace mra {
      * The shared memory (apply_conv_shmem_size) holds W followed by two sets
      * of {Tx, Ty, Tz}.
      */
-    template<typename T, Dimension NDIM, NormId Term,
+    template<typename T, Dimension NDIM, NormId Term, bool Ranged = false,
              concepts::TensorViewArray<3, (size_t)NDIM> ViewTrans,
              concepts::TensorView<4> ViewOpnorms,
              concepts::TensorView<NDIM> ViewF,
@@ -145,8 +145,10 @@ namespace mra {
       const ViewTrans& trans,
       const ViewOpnorms& opnorms,
       const ViewF& f,
-      ViewResult& result  // size K, stores the sum
-      )
+      ViewResult& result,  // size K, stores the sum
+      int term_begin = 0,  // Ranged: only the applied terms term_begin .. term_begin + term_count - 1
+      int term_count = 0,
+      const uint4* tterm = nullptr)  // Ranged: term mu's matrix indices {d0, d1, d2}, in place of NormId::Term
     {
       static_assert(std::is_same_v<T, double>, "apply_conv_k: only double is supported");
       static_assert(NDIM == 3, "apply_conv_k: only NDIM=3 is supported");
@@ -290,9 +292,17 @@ namespace mra {
       }
       auto prefetch = [&](int mu, T* tbuf) {
         /* the matrices of term mu: trans[d] holds them at the term's index (see NormId::Term) */
-        const size_type off_x = (size_type)norm(mu, 2, NormId::Term) * k * k;
-        const size_type off_y = (size_type)norm(mu, 1, NormId::Term) * k * k;
-        const size_type off_z = (size_type)norm(mu, 0, NormId::Term) * k * k;
+        size_type off_x, off_y, off_z;
+        if constexpr (!Ranged) {
+          off_x = (size_type)norm(mu, 2, NormId::Term) * k * k;
+          off_y = (size_type)norm(mu, 1, NormId::Term) * k * k;
+          off_z = (size_type)norm(mu, 0, NormId::Term) * k * k;
+        } else {
+          const uint4 tv = __ldg(tterm + mu);
+          off_x = size_type(tv.z * unsigned(k * k));
+          off_y = size_type(tv.y * unsigned(k * k));
+          off_z = size_type(tv.x * unsigned(k * k));
+        }
         #pragma unroll
         for (int j = 0; j < CJ; ++j) {
           if (csrc[j] != nullptr) {
@@ -316,6 +326,9 @@ namespace mra {
         return norm(mu, 0, NormId::Fac);
       };
       int mu = next_kept(0);
+      if constexpr (Ranged) {
+        for (int s = 0; s < term_begin && mu < rank; ++s) mu = next_kept(mu + 1);
+      }
       T mufac = 0.0;
       if (mu < rank) {
         prefetch(mu, tbufs);
@@ -396,7 +409,12 @@ namespace mra {
          * next term's matrices can go there while this one finishes */
         SYNCTHREADS();
 
-        const int mu_next = next_kept(mu + 1);
+        int mu_next;
+        if constexpr (Ranged) {
+          mu_next = (--term_count > 0) ? next_kept(mu + 1) : rank;  // term_count: terms left, this one included
+        } else {
+          mu_next = next_kept(mu + 1);
+        }
         T mufac_next = 0.0;
         if (mu_next < rank) {
           prefetch(mu_next, tbufs + (buf ^ 1) * 3 * k * k);
@@ -531,6 +549,14 @@ namespace mra {
         return norm(mu, 0, NormId::Fac);
       }
 
+      /* the number of applied terms */
+      DEVSCOPE int count() const {
+        int n = 0;
+        for (int w = 0; w < (m_mask_rank + 31) / 32; ++w) n += __popc(m_mask[w]);
+        for (int mu = m_mask_rank; mu < m_rank; ++mu) n += kept(mu);
+        return n;
+      }
+
     private:
       /* The calling warp fills the mask words of terms first, first + stride,
        * ... (32 terms each). */
@@ -596,7 +622,7 @@ namespace mra {
      * stored at s ^ h(x', y') (see widx), so no store or load has bank
      * conflicts.
      */
-    template<typename T, Dimension NDIM, NormId Term,
+    template<typename T, Dimension NDIM, NormId Term, bool Ranged = false,
              concepts::TensorViewArray<3, (size_t)NDIM> ViewTrans,
              concepts::TensorView<4> ViewOpnorms,
              concepts::TensorView<NDIM> ViewF,
@@ -609,8 +635,10 @@ namespace mra {
       const ViewTrans& trans,
       const ViewOpnorms& opnorms,
       const ViewF& f,
-      ViewResult& result  // size K, stores the sum
-      )
+      ViewResult& result,  // size K, stores the sum
+      int term_begin = 0,  // Ranged: see apply_conv_k
+      int term_count = 0,
+      const uint4* tterm = nullptr)
     {
       static_assert(std::is_same_v<T, double>, "apply_conv_k6: only double is supported");
       static_assert(NDIM == 3, "apply_conv_k6: only NDIM=3 is supported");
@@ -735,9 +763,16 @@ namespace mra {
         plan_yz |= plan_entry(i, false) << (8 * p);
       }
       auto prefetch = [&](int mu, T* tbuf) {
+        [[maybe_unused]] const uint4 tv = Ranged ? __ldg(tterm + mu) : uint4{};
         #pragma unroll
         for (int m = 0; m < 3; ++m) {  // 0: Tx, 1: Ty, 2: Tz
-          const T* src = trans[2 - m].data() + terms.offset(mu, 2 - m, k);
+          const T* src;
+          if constexpr (!Ranged) {
+            src = trans[2 - m].data() + terms.offset(mu, 2 - m, k);
+          } else {
+            const unsigned ti = (m == 0) ? tv.z : (m == 1) ? tv.y : tv.x;
+            src = trans[2 - m].data() + size_type(ti * unsigned(k * k));
+          }
           const uint32_t plan = (m == 0) ? plan_x : plan_yz;
           #pragma unroll
           for (int p = 0; p < PJ; ++p) {
@@ -770,6 +805,9 @@ namespace mra {
       int buf = 0;
       /* mufac is loaded along with the term's prefetch */
       int mu = terms.next(0);
+      if constexpr (Ranged) {
+        mu = terms.advance(mu, term_begin);
+      }
       T mufac = 0.0;
       if (mu < rank) {
         prefetch(mu, tbufs);
@@ -843,7 +881,12 @@ namespace mra {
          * next term's matrices can go there while this one finishes */
         SYNCTHREADS();
 
-        const int mu_next = terms.next(mu + 1);
+        int mu_next;
+        if constexpr (Ranged) {
+          mu_next = (--term_count > 0) ? terms.next(mu + 1) : rank;
+        } else {
+          mu_next = terms.next(mu + 1);
+        }
         T mufac_next = 0.0;
         if (mu_next < rank) {
           prefetch(mu_next, tbufs + (buf ^ 1) * TSET);
@@ -1280,15 +1323,17 @@ namespace mra {
         *reinterpret_cast<double2*>(&resultc[g * k * k + 8 * nt + 2 * t]) = make_double2(acc[nt][0], acc[nt][1]);
       }
     }
+#endif // MRA_HAVE_DMMA
 
     /**
      * Applies all terms of one (R or S) separated operator to the k^3 tensor
      * f with the term function for k: apply_conv_k (k = 16 or 8, K = 8),
      * apply_conv_k6 (k = 12, the R term of K = 6) or apply_conv_k6s (k = 6,
      * the S term of K = 6). What each needs from the block is listed in
-     * apply_term_needs.
+     * apply_term_needs. Declared for every target (the load-balanced kernels
+     * call it directly); does nothing without the tensor-core path.
      */
-    template<typename T, Dimension NDIM, NormId Term,
+    template<typename T, Dimension NDIM, NormId Term, bool Ranged = false,
              concepts::TensorViewArray<3, (size_t)NDIM> ViewTrans,
              concepts::TensorView<4> ViewOpnorms,
              concepts::TensorView<NDIM> ViewF,
@@ -1301,20 +1346,24 @@ namespace mra {
       const ViewTrans& trans,
       const ViewOpnorms& opnorms,
       const ViewF& f,
-      ViewResult& result  // size k, stores the sum
-      )
+      ViewResult& result,  // size k, stores the sum
+      int term_begin = 0,  // Ranged (k = 16, 12): see apply_conv_k
+      int term_count = 0,
+      const uint4* tterm = nullptr)
     {
+#ifdef MRA_HAVE_DMMA
       constexpr size_type kv = decltype(k)::value;
+      static_assert(!Ranged || kv == 16 || kv == 12, "apply_term: term ranges only for k = 16 and 12");
       if constexpr (kv == 16 || kv == 8) {
-        apply_conv_k<T, NDIM, Term>(opid, k, rank, optol, trans, opnorms, f, result);
+        apply_conv_k<T, NDIM, Term, Ranged>(opid, k, rank, optol, trans, opnorms, f, result, term_begin, term_count, tterm);
       } else if constexpr (kv == 12) {
-        apply_conv_k6<T, NDIM, Term>(opid, k, rank, optol, trans, opnorms, f, result);
+        apply_conv_k6<T, NDIM, Term, Ranged>(opid, k, rank, optol, trans, opnorms, f, result, term_begin, term_count, tterm);
       } else {
         static_assert(kv == 6, "apply_term: no term function for this k (see apply_term_needs)");
         apply_conv_k6s<T, NDIM, Term>(opid, k, rank, optol, trans, opnorms, f, result);
       }
-    }
 #endif // MRA_HAVE_DMMA
+    }
 
     /**
      * Whether apply_conv takes the tensor-core path for a K of type KT: K is
@@ -1422,15 +1471,50 @@ namespace mra {
       const ViewTranss& transs,
       const ViewOpnorms& opnorms,
       const T* fptr,      // f, (2K)^3
-      T* resultc)         // K^3
+      T* resultc,         // K^3
+      T cnorm = -1.0)     // ||f|| if known (the load-balancing pre-pass)
     {
 #ifdef MRA_HAVE_DMMA
       constexpr unsigned k = decltype(K)::value;
       static_assert(k == 8, "apply_conv_s_warp: only K = 8 is split off");
-      const auto s = conv_screen(opid, fac, tol, T(normf_block_by_warp<BS, 8 * k * k * k>(fptr)), opnorms);
+      if (cnorm < 0) cnorm = normf_block_by_warp<BS, 8 * k * k * k>(fptr);
+      const auto s = conv_screen(opid, fac, tol, cnorm, opnorms);
       if (!s.pass) return;
       apply_conv_k8w<T, NDIM, NormId::Snorm>(opid, s.rank, s.optol, transs, opnorms, fptr, resultc);
 #endif // MRA_HAVE_DMMA
+    }
+
+    /**
+     * For the load-balancing pre-pass, one warp: ||f|| into cnorm (as a
+     * BS-thread block computes it) and the number of applied R terms, 0 if
+     * gated out. The pieces split f's terms by this count, so it screens as
+     * apply_conv_k and apply_conv_k6 do. Traps without the tensor-core path.
+     */
+    template<typename T, Dimension NDIM, unsigned BS, concepts::TensorView<4> ViewOpnorms>
+    DEVSCOPE int lb_count_r(
+      int opid,
+      auto K,
+      const T fac,
+      const T tol,
+      const ViewOpnorms& opnorms,
+      const T* fptr,  // f, (2K)^3
+      T& cnorm)
+    {
+      int n = 0;
+#ifdef MRA_HAVE_DMMA
+      constexpr unsigned k2 = 2 * decltype(K)::value;
+      cnorm = normf_block_by_warp<BS, k2 * k2 * k2>(fptr);
+      const auto s = conv_screen(opid, fac, tol, cnorm, opnorms);
+      if (s.pass) {
+        const unsigned lane = thread_id() % MRA_WARP_SIZE;
+        __shared__ typename conv_terms<T, NDIM, NormId::Rnorm>::mask_type mask[apply_conv_s_warps];
+        const conv_terms<T, NDIM, NormId::Rnorm> terms(opid, s.rank, s.optol, opnorms, mask[thread_id() / MRA_WARP_SIZE], lane);
+        n = terms.count();
+      }
+#elif defined(__CUDA_ARCH__)
+      __trap();
+#endif // MRA_HAVE_DMMA
+      return n;
     }
 
     /**

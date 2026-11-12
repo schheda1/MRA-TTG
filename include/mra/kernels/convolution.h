@@ -7,6 +7,7 @@
 #include <iostream>
 #include <tuple>
 #include <vector>
+#include <cstdlib>
 #include "mra/misc/device_batch_pool.h"
 #include "mra/tensor/sparsitymanager.h"
 #include "mra/ops/mxm.h"
@@ -951,6 +952,539 @@ namespace mra{
       }
     }
 
+    /**
+     * Load balancing (MRA_CONV_LB): per position, c0 units plus one per
+     * applied R term, split evenly per SM, then into R parts per SM. A
+     * position split across parts is summed by its last piece to finish,
+     * which does the epilogue.
+     */
+
+    /** What the pre-pass found for one position. */
+    template <typename T>
+    struct lb_rec {
+      const T* in_data;  // the position's entries of in, f and result
+      const T* f_data;
+      T* result_data;
+      unsigned member, fnid, nr;  // nr: applied R terms
+      T cnorm;                    // ||f||
+    };
+
+    /** The state of one load-balanced launch, shared by its kernels. */
+    template <typename T>
+    struct lb_bufs {
+      T* tmp;              // the blocks' scratch
+      T* s_result;         // SDone: the positions' S terms
+      T* partials;         // per part: 2 partial results of (2K)^3 (lb_slot)
+      lb_rec<T>* recs;     // per position
+      unsigned* prefix;    // per position: its units (pre-pass), then their exclusive prefix sum (scan); then the total
+      unsigned* arrive;    // per position: terms of the finished pieces
+      unsigned* pos_lo;    // per part: its positions [pos_lo, pos_hi)
+      unsigned* pos_hi;
+      unsigned* counters;  // mode 1: a slot counter per SM, then a taken flag per part; mode 2: a cursor per SM
+      uint4* tterms;       // per member, tcap entries: the matrix indices {d0, d1, d2} of (opid, term)
+      unsigned n;          // positions
+      unsigned tcap;
+      unsigned num_sms;
+      unsigned R;          // parts per SM
+      unsigned c0;
+    };
+
+    /**
+     * lb_part_lo: the first item of part p of n items in np parts (the first
+     * n % np parts one larger); lb_part_of: the part of item x. lb_sub and
+     * lb_sub_of: the same for part g = s * R + j (the j-th of SM s's R parts)
+     * of W units.
+     */
+    SCOPE unsigned lb_part_lo(unsigned n, unsigned np, unsigned p) {
+      const unsigned q = n / np, r = n % np;
+      return p * q + (p < r ? p : r);
+    }
+    SCOPE unsigned lb_part_of(unsigned n, unsigned np, unsigned x) {
+      const unsigned q = n / np, r = n % np;
+      return x < r * (q + 1) ? x / (q + 1) : r + (x - r * (q + 1)) / q;  // q > 0 in the second case
+    }
+    struct lb_parts { unsigned W, S, R; };  // W units, S SMs, R parts per SM
+    struct lb_range { unsigned lo, hi; };
+    SCOPE lb_range lb_sub(const lb_parts& q, unsigned g) {
+      const unsigned s = g / q.R, j = g % q.R;
+      const unsigned slo = lb_part_lo(q.W, q.S, s), n = lb_part_lo(q.W, q.S, s + 1) - slo;
+      return {slo + lb_part_lo(n, q.R, j), slo + lb_part_lo(n, q.R, j + 1)};
+    }
+    SCOPE unsigned lb_sub_of(const lb_parts& q, unsigned x) {
+      const unsigned s = lb_part_of(q.W, q.S, x);
+      const unsigned slo = lb_part_lo(q.W, q.S, s), n = lb_part_lo(q.W, q.S, s + 1) - slo;
+      return s * q.R + lb_part_of(n, q.R, x - slo);
+    }
+
+    /** The last pos with prefix[pos] <= x; prefix is non-decreasing from prefix[0] = 0. */
+    SCOPE unsigned lb_pos_of(const unsigned* prefix, unsigned n, unsigned x) {
+      unsigned a = 0, b = n;
+      while (b - a > 1) {
+        const unsigned c = (a + b) / 2;
+        if (prefix[c] <= x) a = c; else b = c;
+      }
+      return a;
+    }
+
+    /**
+     * The piece of a position (units [u0, u1), its last nr units its terms)
+     * in a part (units rg): whether there is one, whether it is the whole
+     * position, its terms term_begin .. term_begin + term_count - 1, and for
+     * a split position the parts g0 .. g1 its terms fall in.
+     */
+    struct lb_piece_t { bool work, whole; unsigned term_begin, term_count, g0, g1; };
+    SCOPE lb_piece_t lb_piece_of(unsigned u0, unsigned u1, unsigned nr, lb_range rg, const lb_parts& q) {
+      lb_piece_t p{false, true, 0, 0, 0, 0};
+      if (nr == 0) {
+        p.work = (u0 >= rg.lo);  // no terms: the part with the first unit does it all
+        return p;
+      }
+      const unsigned ub = u1 - nr;  // the first term's unit
+      const unsigned bl = ub > rg.lo ? ub : rg.lo, bh = u1 < rg.hi ? u1 : rg.hi;
+      if (bh <= bl) return p;  // only fixed-cost units in this part
+      p.work = true;
+      p.term_begin = bl - ub;
+      p.term_count = bh - bl;
+      p.whole = (p.term_count == nr);
+      if (!p.whole) {
+        p.g0 = lb_sub_of(q, ub);
+        p.g1 = lb_sub_of(q, u1 - 1);
+      }
+      return p;
+    }
+
+    /**
+     * Part g's slot for the partial result of a position whose terms start in
+     * part g0. 2 per part: a part can hold the end of one split position and
+     * the start of another.
+     */
+    SCOPE size_type lb_slot(unsigned g, unsigned g0) { return 2 * size_type(g) + (g == g0 ? 1 : 0); }
+
+    DEVSCOPE unsigned lb_smid() {
+#if defined(__CUDA_ARCH__)
+      unsigned s;
+      asm volatile("mov.u32 %0, %%smid;" : "=r"(s));
+      return s;
+#else
+      return 0;
+#endif
+    }
+
+    /** Called by a whole warp: the first t < n with open(t), n if none. */
+    template <typename Pred>
+    DEVSCOPE unsigned lb_warp_first(unsigned n, Pred&& open) {
+#if defined(__CUDA_ARCH__)
+      const unsigned lane = thread_id() % 32;
+      for (unsigned base = 0; base < n; base += 32) {
+        const unsigned bits = __ballot_sync(0xffffffffu, base + lane < n && open(base + lane));
+        if (bits) return base + __ffs(bits) - 1;
+      }
+#endif
+      return n;
+    }
+
+    /** Load-balancing pre-pass: the term table, then per position (one warp) its record, units, arrive and S term. */
+    template <typename T, Dimension NDIM, typename KT>
+    LAUNCH_BOUNDS(mra::accel::apply_conv_s_warps * 32)
+    GLOBALSCOPE void convolution_lb_prepass_batched(
+      ConvolutionBatchArg<T, NDIM>* args,
+      const size_type* member_offsets,
+      size_type num_members,
+      lb_bufs<T> b,
+      KT K,
+      const T fac)
+    {
+      using idx = ConvolutionBatchArgIdx;
+      const size_type ntab = size_type(num_members) * b.tcap;
+      for (size_type e = size_type(blockIdx.x) * blockDim.x + thread_id(); e < ntab; e += size_type(gridDim.x) * blockDim.x) {
+        const auto& arg = args[e / b.tcap];
+        const auto& opn = std::get<idx::opnorms>(arg);
+        const size_type i = e % b.tcap, nrank = opn.dim(1);
+        if (i < std::min<size_type>(opn.dim(0), std::get<idx::n>(arg)) * nrank) {  // opid < n
+          const size_type c = i / nrank, mu = i % nrank;
+          b.tterms[e] = make_uint4((unsigned)opn(c, mu, 0, (size_type)NormId::Term), (unsigned)opn(c, mu, 1, (size_type)NormId::Term),
+                                   (unsigned)opn(c, mu, 2, (size_type)NormId::Term), 0u);
+        }
+      }
+
+      constexpr int NW = mra::accel::apply_conv_s_warps;
+      const int warp = thread_id() / 32;
+      const size_type nwarps = size_type(gridDim.x) * NW;
+      for (size_type pos = size_type(blockIdx.x) * NW + warp; pos < b.n; pos += nwarps) {
+        size_type local_pos;
+        const size_type member = find_member_for_pos_warp(member_offsets, num_members, pos, &local_pos);
+        auto& arg = args[member];
+        const auto& in_view = std::get<idx::in_view>(arg);
+        const auto& f_view = std::get<idx::f_view>(arg);
+        auto& result_view = std::get<idx::result_view>(arg);
+        const auto& opnorms = std::get<idx::opnorms>(arg);
+        const size_type i = find_nth_allocated_warp(std::get<idx::n>(arg), local_pos, result_view);
+        const bool fzero = f_view.is_zero(i);
+        const int opid = opnorms.dim(0) > 1 ? static_cast<int>(i) : 0;
+        lb_rec<T> r{view_at_warp(in_view, i).data(), view_at_warp(f_view, i).data(), view_at_warp(result_view, i).data(),
+                    static_cast<unsigned>(member), static_cast<unsigned>(i), 0u, T(0)};
+        if (!fzero) {
+          const int n = mra::accel::lb_count_r<T, NDIM, conv_launch_threads<KT>()>(opid, K, fac, std::get<idx::tol>(arg), opnorms,
+                                                                                    r.f_data, r.cnorm);
+          r.nr = std::get<idx::at>(arg)[0] ? n : 0;
+        }
+        if (thread_id() % 32 == 0) {
+          b.recs[pos] = r;
+          b.prefix[pos] = b.c0 + r.nr;  // its units, summed up by the scan
+          b.arrive[pos] = 0;
+        }
+        if constexpr (mra::accel::apply_conv_splits_s<KT>()) {
+          if (!fzero && std::get<idx::at>(arg)[1]) {
+            mra::accel::apply_conv_s_warp<T, NDIM, conv_launch_threads<KT>()>(opid, K, fac, std::get<idx::tol>(arg),
+                                                                              std::get<idx::transs>(arg), opnorms, r.f_data,
+                                                                              &b.s_result[pos * mra::pow(K, Int<NDIM>{})], r.cnorm);
+          }
+        }
+      }
+    }
+
+    /**
+     * One block of NT threads: b.prefix becomes the exclusive prefix sum of
+     * the units in it (b.prefix[n]: the total), then each part's positions
+     * [pos_lo, pos_hi); zeroes the counters.
+     */
+    template <unsigned NT, typename T>
+    GLOBALSCOPE void convolution_lb_scan(lb_bufs<T> b)
+    {
+#if defined(__CUDA_ARCH__)
+      constexpr unsigned IPT = 4, NWS = NT / 32;
+      static_assert(NWS <= 32, "convolution_lb_scan: one warp scans the warp sums");
+      __shared__ unsigned wsum[NWS];
+      const unsigned tid = thread_id(), lane = tid % 32, warp = tid / 32, n = b.n, G = b.num_sms * b.R;
+      for (unsigned c = tid; c < b.num_sms + G; c += NT) b.counters[c] = 0;
+      auto warp_incl = [lane](unsigned x) {  // inclusive sum over the warp's lanes
+        for (unsigned d = 1; d < 32; d <<= 1) {
+          const unsigned y = __shfl_up_sync(0xffffffffu, x, d);
+          if (lane >= d) x += y;
+        }
+        return x;
+      };
+      unsigned carry = 0;  // the units of the tiles before
+      for (unsigned base = 0; base < n; base += NT * IPT) {
+        unsigned v[IPT], s = 0;  // each thread reads its entries before any are written
+        for (unsigned k = 0; k < IPT; ++k) {
+          const unsigned x = base + tid * IPT + k;
+          v[k] = x < n ? b.prefix[x] : 0u;
+          s += v[k];
+        }
+        const unsigned incl = warp_incl(s);
+        if (lane == 31) wsum[warp] = incl;
+        SYNCTHREADS();
+        if (warp == 0) {
+          const unsigned w = warp_incl(lane < NWS ? wsum[lane] : 0u);
+          if (lane < NWS) wsum[lane] = w;
+        }
+        SYNCTHREADS();
+        unsigned run = carry + (warp > 0 ? wsum[warp - 1] : 0u) + incl - s;
+        for (unsigned k = 0; k < IPT; ++k) {
+          const unsigned x = base + tid * IPT + k;
+          if (x < n) b.prefix[x] = run;
+          run += v[k];
+        }
+        carry += wsum[NWS - 1];
+        SYNCTHREADS();  // wsum is reused by the next tile
+      }
+      if (tid == 0) b.prefix[n] = carry;  // lb_pos_of below reads entries below n only
+      const lb_parts q{carry, b.num_sms, b.R};
+      for (unsigned g = tid; g < G; g += NT) {
+        const lb_range r = lb_sub(q, g);
+        const bool any = r.lo < r.hi;
+        b.pos_lo[g] = any ? lb_pos_of(b.prefix, n, r.lo) : 0;
+        b.pos_hi[g] = any ? lb_pos_of(b.prefix, n, r.hi - 1) + 1 : 0;
+      }
+#endif // __CUDA_ARCH__
+    }
+
+    /**
+     * Part g's piece of position pos, if it has one (lb_piece_of), using the
+     * pre-pass's record. A whole position goes as in convolution_process_one.
+     * A split position's piece stores its partial result in its slot
+     * (lb_slot); the last piece to finish adds the slots up in part order and
+     * does the epilogue.
+     */
+    template <typename T, Dimension NDIM>
+    DEVSCOPE void convolution_lb_piece(
+      ConvolutionBatchArg<T, NDIM>* args,
+      unsigned pos,
+      unsigned g,
+      const lb_parts& q,
+      const lb_bufs<T>& b,
+      auto K,
+      const T fac)
+    {
+#if defined(__CUDA_ARCH__)
+      const lb_rec<T> rec = b.recs[pos];
+      const lb_piece_t p = lb_piece_of(b.prefix[pos], b.prefix[pos + 1], rec.nr, lb_sub(q, g), q);
+      if (!p.work) return;
+      using idx = ConvolutionBatchArgIdx;
+      constexpr bool SDone = mra::accel::apply_conv_splits_s<decltype(K)>();
+      auto TWOK = Int<2>{}*K;
+      using dims_k_type = decltype(make_dims<NDIM>(K));
+      using dims_2k_type = decltype(make_dims<NDIM>(TWOK));
+      using tensor_view_k_type = DenseTensorView<T, NDIM, dims_k_type>;
+      using tensor_view_2k_type = DenseTensorView<T, NDIM, dims_2k_type>;
+      using const_tensor_view_2k_type = DenseTensorView<const T, NDIM, dims_2k_type>;
+      SHARED tensor_view_k_type f0, resultc;
+      SHARED tensor_view_2k_type work1, work2, result, staged_in;
+      SHARED const_tensor_view_2k_type f, in;
+      SHARED int last;
+      const size_type k3 = mra::pow(TWOK, Int<NDIM>{});
+      const size_type i = rec.fnid;
+
+      auto& arg = args[rec.member];
+      const auto& f_view = std::get<idx::f_view>(arg);
+      auto& result_view = std::get<idx::result_view>(arg);
+      auto& resnorms = std::get<idx::resnorms_view>(arg);
+      const auto& opnorms = std::get<idx::opnorms>(arg);
+      const T tol = std::get<idx::tol>(arg);
+      const std::array<bool, 2>& at = std::get<idx::at>(arg);
+
+      if (is_team_lead()) {
+        size_type fnid;        // the leader's copy of i
+        T* out_ptr = nullptr;  // unused: no atomic_out here
+        convolution_process_one_leader<T, NDIM>(rec.in_data, rec.f_data, rec.result_data, b.tmp, K, TWOK, 0, 0, blockIdx.x,
+                                                f0, resultc, work1, work2, staged_in, f, in, result, i, fnid, false, out_ptr,
+                                                SDone ? &b.s_result[pos * mra::pow(K, Int<NDIM>{})] : nullptr);
+      }
+      SYNCTHREADS();
+
+      if (f_view.is_zero(i)) {  // no terms: whole
+        result = in;
+        if (!resnorms.empty()) {
+          auto resnorm = normf(result);
+          if (is_team_lead()) resnorms[i] = resnorm;
+        }
+      } else {
+        const int opid = opnorms.dim(0) > 1 ? static_cast<int>(i) : 0;
+        const auto s = mra::accel::conv_screen(opid, fac, tol, rec.cnorm, opnorms);
+        if (p.whole) staged_in = in;  // result may be in's storage, see convolution_process_one
+        if (rec.nr > 0) {  // nr > 0 implies at[0] and the gate
+          tensor_view_2k_type part(b.partials + lb_slot(g, p.g0) * k3,  // not used if whole
+                                   broadcast_dims<typename tensor_view_2k_type::dims_type>(TWOK, std::make_index_sequence<NDIM>{}));
+          const uint4* tt = b.tterms + size_type(rec.member) * b.tcap + size_type(opid) * opnorms.dim(1);
+          mra::accel::apply_term<T, NDIM, NormId::Rnorm, true>(opid, TWOK, s.rank, s.optol, std::get<idx::transr>(arg), opnorms,
+                                                              f, p.whole ? result : part, p.term_begin, p.term_count, tt);
+        } else {
+          result = 0.0;  // whole: no R term applied
+        }
+        if (!p.whole) {
+          /* publish this piece; the last to finish (all nr terms in) sums the slots of parts g0 .. g1 */
+          __threadfence();
+          SYNCTHREADS();
+          if (is_team_lead()) last = (atomicAdd(&b.arrive[pos], p.term_count) + p.term_count == rec.nr);
+          SYNCTHREADS();
+          if (!last) return;
+          __threadfence();
+          staged_in = in;
+          T* rptr = result.data();
+          bool first = true;
+          for (unsigned h = p.g0; h <= p.g1; ++h) {
+            const lb_range r = lb_sub(q, h);
+            if (r.lo == r.hi) continue;
+            const T* src = b.partials + lb_slot(h, p.g0) * k3;
+            for (size_type e = thread_id(); e < k3; e += block_size()) rptr[e] = first ? src[e] : rptr[e] + src[e];
+            first = false;
+          }
+          SYNCTHREADS();
+        }
+        if (s.pass) {
+          std::array<Slice, NDIM> s0 = std::array<Slice, NDIM>{Slice(0, K), Slice(0, K), Slice(0, K)};
+          if (!at[1]) {
+            resultc = 0.0;
+          } else if constexpr (!SDone) {
+            f0 = f(s0);
+            mra::accel::apply_term<T, NDIM, NormId::Snorm>(opid, K, s.rank, s.optol, std::get<idx::transs>(arg),
+                                                          opnorms, f0, resultc);
+          }
+          result(s0) += resultc;
+        }
+        convolution_finalize<T, NDIM>(fac, tol, staged_in, result, resnorms.empty() ? nullptr : &resnorms[i]);
+      }
+      if (!resnorms.empty() && is_team_lead() && resnorms[i] == 0.0) {
+        result_view.set_state(i, SparsityState::ALLOCATED);
+      }
+#endif // __CUDA_ARCH__
+    }
+
+    /** Mode 1: one part per block. A block runs its SM's next part, then any part not yet taken. */
+    template <typename T, Dimension NDIM, typename KT>
+    LAUNCH_BOUNDS(conv_launch_threads<KT>())
+    GLOBALSCOPE void convolution_kernel_batched_lb(ConvolutionBatchArg<T, NDIM>* args, lb_bufs<T> b, KT K, const T fac)
+    {
+#if defined(__CUDA_ARCH__)
+      const lb_parts q{b.prefix[b.n], b.num_sms, b.R};
+      const unsigned G = q.S * q.R;
+      unsigned* claimed = b.counters + b.num_sms;
+      SHARED unsigned g_sh;
+
+      if (is_team_lead()) {  // home part: this SM's next slot
+        const unsigned s = lb_smid();
+        const unsigned j = s < b.num_sms ? atomicAdd(&b.counters[s], 1u) : q.R;
+        const unsigned g = s * q.R + j;
+        g_sh = (j < q.R && atomicCAS(&claimed[g], 0u, 1u) == 0u) ? g : G;
+      }
+      SYNCTHREADS();
+      /* takes a part no block has taken, or returns G */
+      auto steal = [&]() -> unsigned {
+        SYNCTHREADS();  // every thread has read g_sh
+        if (thread_id() < 32) {
+          unsigned c;
+          while (true) {
+            c = lb_warp_first(G, [&](unsigned x) { return *reinterpret_cast<volatile unsigned*>(&claimed[x]) == 0u; });
+            if (c == G) break;
+            unsigned won = 0;
+            if (thread_id() == 0) won = (atomicCAS(&claimed[c], 0u, 1u) == 0u);
+            if (__shfl_sync(0xffffffffu, won, 0)) break;
+          }
+          if (thread_id() == 0) g_sh = c;
+        }
+        SYNCTHREADS();
+        return g_sh;
+      };
+      unsigned g = g_sh;
+      if (g == G) g = steal();
+      while (g != G) {
+        for (unsigned pos = b.pos_lo[g], end = b.pos_hi[g]; pos < end; ++pos) {
+          convolution_lb_piece<T, NDIM>(args, pos, g, q, b, K, fac);
+          SYNCTHREADS();
+        }
+        g = steal();
+      }
+#endif // __CUDA_ARCH__
+    }
+
+    /**
+     * Mode 2: one part per SM. Its blocks take positions one at a time from
+     * the SM's cursor (b.counters); a block whose SM is done helps another SM.
+     */
+    template <typename T, Dimension NDIM, typename KT>
+    LAUNCH_BOUNDS(conv_launch_threads<KT>())
+    GLOBALSCOPE void convolution_kernel_batched_lb_sm(ConvolutionBatchArg<T, NDIM>* args, lb_bufs<T> b, KT K, const T fac)
+    {
+#if defined(__CUDA_ARCH__)
+      const lb_parts q{b.prefix[b.n], b.num_sms, b.R};
+      SHARED unsigned s_sh, k_sh;
+      unsigned k_next = 0;  // team lead
+
+      if (is_team_lead()) {
+        const unsigned sm = lb_smid();
+        s_sh = sm < b.num_sms ? sm : 0;
+        k_sh = atomicAdd(&b.counters[s_sh], 1u);
+      }
+      SYNCTHREADS();
+      while (true) {
+        const unsigned s = s_sh, pos = b.pos_lo[s] + k_sh;
+        SYNCTHREADS();  // every thread has read s_sh and k_sh
+        if (pos < b.pos_hi[s]) {
+          if (is_team_lead()) k_next = atomicAdd(&b.counters[s], 1u);  // the next position, claimed ahead
+          convolution_lb_piece<T, NDIM>(args, pos, s, q, b, K, fac);
+          if (is_team_lead()) k_sh = k_next;
+          SYNCTHREADS();
+          continue;
+        }
+        /* this SM's part is done: help one that is not */
+        if (thread_id() < 32) {
+          const unsigned t = lb_warp_first(b.num_sms, [&](unsigned x) {
+            return b.pos_lo[x] + *reinterpret_cast<volatile unsigned*>(&b.counters[x]) < b.pos_hi[x];
+          });
+          if (thread_id() == 0) {
+            s_sh = t;
+            if (t < b.num_sms) k_sh = atomicAdd(&b.counters[t], 1u);
+          }
+        }
+        SYNCTHREADS();
+        if (s_sh == b.num_sms) break;
+      }
+#endif // __CUDA_ARCH__
+    }
+
+#if defined(MRA_HAVE_KERNEL_DEFINITIONS) && defined(MRA_ENABLE_CUDA)
+    /** MRA_CONV_LB: 0 off, 1 mode 1 (convolution_kernel_batched_lb), 2 mode 2 (convolution_kernel_batched_lb_sm). */
+    inline int lb_mode() {
+      static const int m = [] { const char* e = std::getenv("MRA_CONV_LB"); return e != nullptr ? std::atoi(e) : 0; }();
+      return m;
+    }
+
+    /** The load-balanced launch: pre-pass, scan, then the mode's kernel at the resident grid. */
+    template <typename T, Dimension NDIM, typename KT>
+    void submit_convolution_lb(
+      GroupedBatchPool<ConvolutionBatchArg<T, NDIM>>& pool,
+      typename GroupedBatchPool<ConvolutionBatchArg<T, NDIM>>::slot_t& slot,
+      size_type num_members,
+      size_type total_nonzero,
+      KT K,
+      const T fac,
+      Dim3 thread_dims,
+      std::size_t smem_size,
+      ttg::device::Stream stream)
+    {
+      // an empty grid is an invalid launch (see submit_convolution_kernel_batched)
+      if (total_nonzero == 0) return;
+      /* a position's fixed cost in units; >= 1 so every position has a unit */
+      static const unsigned c0 = [] {
+        const char* e = std::getenv("MRA_CONV_LB_C0");
+        return static_cast<unsigned>(std::max(1, e != nullptr ? std::atoi(e) : 10));
+      }();
+      static const unsigned num_sms = [] {
+        int device = 0, n = 0;
+        cudaGetDevice(&device);
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, device);
+        return static_cast<unsigned>(n);
+      }();
+      using idx = ConvolutionBatchArgIdx;
+      constexpr bool SDone = mra::accel::apply_conv_splits_s<KT>();
+      const bool per_sm = lb_mode() == 2;
+      auto kernel = per_sm ? &convolution_kernel_batched_lb_sm<T, NDIM, KT> : &convolution_kernel_batched_lb<T, NDIM, KT>;
+      const unsigned grid = kernel_grid_cap(kernel, static_cast<int>(thread_dims.x * thread_dims.y * thread_dims.z), smem_size, 1);
+      lb_bufs<T> b{};
+      b.n = static_cast<unsigned>(total_nonzero);
+      b.num_sms = num_sms;
+      b.R = per_sm ? 1 : grid / num_sms;
+      b.c0 = c0;
+      for (const auto& a : slot.args) {  // term table entries per member: its operators (at most n) x rank
+        const auto& opn = std::get<idx::opnorms>(a);
+        b.tcap = std::max<unsigned>(b.tcap, static_cast<unsigned>(std::min<size_type>(opn.dim(0), std::get<idx::n>(a)) * opn.dim(1)));
+      }
+      const std::size_t NP = std::size_t(num_sms) * b.R, k3 = mra::pow(2 * KT::value, NDIM);
+      /* one scratch region, each array at an aligned offset */
+      std::size_t bytes = 0;
+      auto carve = [&bytes](std::size_t size) { const std::size_t at = bytes; bytes += align_to_type<T>(size); return at; };
+      const std::size_t o_tmp = carve(grid * convolution_tmp_size<NDIM>(K) * sizeof(T));
+      const std::size_t o_s = carve(SDone ? b.n * mra::pow(KT::value, NDIM) * sizeof(T) : 0);
+      const std::size_t o_part = carve(2 * NP * k3 * sizeof(T));
+      const std::size_t o_rec = carve(b.n * sizeof(lb_rec<T>));
+      const std::size_t o_prefix = carve((b.n + 1) * sizeof(unsigned));
+      const std::size_t o_arrive = carve(b.n * sizeof(unsigned));
+      const std::size_t o_pos = carve(2 * NP * sizeof(unsigned));
+      const std::size_t o_counters = carve((num_sms + NP) * sizeof(unsigned));
+      const std::size_t o_terms = carve(std::size_t(num_members) * b.tcap * sizeof(uint4));
+      char* ptr = pool.template ensure_scratch<char>(slot, bytes);
+      b.tmp = reinterpret_cast<T*>(ptr + o_tmp);
+      b.s_result = SDone ? reinterpret_cast<T*>(ptr + o_s) : nullptr;
+      b.partials = reinterpret_cast<T*>(ptr + o_part);
+      b.recs = reinterpret_cast<lb_rec<T>*>(ptr + o_rec);
+      b.prefix = reinterpret_cast<unsigned*>(ptr + o_prefix);
+      b.arrive = reinterpret_cast<unsigned*>(ptr + o_arrive);
+      b.pos_lo = reinterpret_cast<unsigned*>(ptr + o_pos);
+      b.pos_hi = b.pos_lo + NP;
+      b.counters = reinterpret_cast<unsigned*>(ptr + o_counters);
+      b.tterms = reinterpret_cast<uint4*>(ptr + o_terms);
+
+      constexpr int pw = mra::accel::apply_conv_s_warps;
+      const size_type grid_p = std::min<size_type>((total_nonzero + pw - 1) / pw,
+          kernel_grid_cap(convolution_lb_prepass_batched<T, NDIM, KT>, pw * 32, 0, 1));
+      CALL_KERNEL((convolution_lb_prepass_batched<T, NDIM, KT>), grid_p, pw * 32, 0, stream,
+                  (slot.dev_args, slot.dev_offsets, num_members, b, K, fac));
+      CALL_KERNEL((convolution_lb_scan<1024, T>), 1, 1024, 0, stream, (b));
+      CALL_KERNEL(kernel, grid, thread_dims, smem_size, stream, (slot.dev_args, b, K, fac));
+    }
+#endif // MRA_HAVE_KERNEL_DEFINITIONS && MRA_ENABLE_CUDA
+
 #if defined(MRA_CHECK_NORMS)
     /**
      * Debug-only: cross-checks, for every member, that the flattened launch
@@ -1065,6 +1599,16 @@ namespace mra{
     // first allocation already covers every later launch and never needs to
     // grow (see its comment for why growing it would be unsafe).
     detail::with_ct_K(K, [&](auto ctK) {
+#if defined(MRA_ENABLE_CUDA)
+      // load balancing (MRA_CONV_LB): tensor-core Ks, not with atomic_out (positions share results)
+      if constexpr (mra::accel::apply_conv_has_path<decltype(ctK)>()) {
+        if (!atomic_out && detail::lb_mode() != 0) {
+          detail::submit_convolution_lb<T, NDIM>(pool, slot, num_members, total_nonzero, ctK, fac,
+                                                 thread_dims, smem_size, stream);
+          return;
+        }
+      }
+#endif // MRA_ENABLE_CUDA
       size_type grid_cap = detail::kernel_grid_cap(detail::convolution_kernel_batched<T, NDIM, decltype(ctK)>, threads, smem_size);
       size_type grid_x = std::min<size_type>(total_nonzero, grid_cap);
       constexpr bool SDone = mra::accel::apply_conv_splits_s<decltype(ctK)>();
